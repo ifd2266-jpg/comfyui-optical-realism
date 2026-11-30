@@ -1,0 +1,4 @@
+renders/cache/
+renders/input.mov
+renders/*.mov
+__pycache__/
