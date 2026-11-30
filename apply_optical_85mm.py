@@ -27,6 +27,15 @@ Added for the Sony FE 85mm f/1.4 GM video pipeline
   layered_bokeh             variable-radius gather bokeh in linear light using a
                             stack of circular f/1.4 discs + normalised convolution
                             (no sharp-subject halo leaking into the background)
+  coc_ramp_px               signed CoC with a steep ramp right behind the focus slab
+  focus_matte               soft in-focus slab matte from disparity (NO dilation)
+  guided_filter /           edge-aware matte snap to the RGB contour + a ~1px
+  refine_matte_contour      (1080p) / ~2px (4K) sub-pixel soft alpha edge
+  push_pull_fill            pyramid inpainting: extends background colours / CoC
+                            inward underneath the subject silhouette
+  defocus_composite         exclude subject -> inpaint background under it ->
+                            disc bokeh -> soft-alpha composite (no edge halo)
+  foreground_over           near-plane (plate) blur spilling over the subject
 
 Run ``python3 apply_optical_85mm.py in.png depth.png out.png`` for a still-image
 demo (depth.png: white = near, like Depth Anything output).
@@ -234,8 +243,11 @@ def layered_bokeh(lin, coc_abs, levels=None, bg_guard=None):
     """
     if levels is None:
         mx = float(coc_abs.max())
-        levels = [0.0] + [r for r in (1.0, 2.0, 3.5, 5.5, 8.0, 11.0, 15.0, 20.0, 26.0, 33.0, 41.0)
-                          if r < mx + 4.0]
+        stack = (1.0, 2.0, 3.5, 5.5, 8.0, 11.0, 15.0, 20.0, 26.0, 33.0, 41.0, 50.0,
+                 60.0, 72.0, 86.0, 102.0, 120.0, 140.0)
+        levels = [0.0] + [r for r in stack if r < mx * 1.2 + 1.0]
+        if len(levels) < len(stack) + 1 and levels[-1] < mx:
+            levels.append(stack[len(levels) - 1])
     levels = list(levels)
     out = np.zeros_like(lin)
     prev = lin
@@ -258,6 +270,139 @@ def layered_bokeh(lin, coc_abs, levels=None, bg_guard=None):
         out = np.where(inside[..., None], blend, out)
         prev = cur
     return out
+
+
+def coc_ramp_px(disp, slab_back, slab_front, d_bg, r_bg, fg_ratio=0.38,
+                d_fg_full=0.78, gamma_back=0.55, gamma_front=0.7):
+    """Signed CoC radius (px): + behind the focus slab, - in front of it.
+
+    Behind: r_bg * x^gamma with x = (slab_back - d) / (slab_back - d_bg).
+    gamma < 1 makes the blur rise steeply right behind the subject (a close-
+    focused 85mm f/1.4 throws objects only a little behind the subject heavily
+    out of focus) while still reaching ``r_bg`` at the far background.
+    In front: up to ``fg_ratio`` * r_bg, reached at disparity ``d_fg_full``.
+    """
+    d = _np(disp)
+    xb = np.clip((slab_back - d) / max(slab_back - d_bg, 1e-3), 0.0, 1.0)
+    xf = np.clip((d - slab_front) / max(d_fg_full - slab_front, 1e-3), 0.0, 1.0)
+    return (r_bg * np.power(xb, gamma_back)
+            - fg_ratio * r_bg * np.power(xf, gamma_front)).astype(np.float32)
+
+
+def focus_matte(disp, slab_back, slab_front, soft=0.015):
+    """In-focus slab matte (1 = sharp) straight from disparity, no dilation."""
+    d = _np(disp)
+    back = smoothstep((d - (slab_back - soft)) / (2 * soft))
+    front = 1.0 - smoothstep((d - (slab_front - soft)) / (2 * soft))
+    return (back * front).astype(np.float32)
+
+
+def _box(x, r):
+    return cv2.boxFilter(x, -1, (2 * r + 1, 2 * r + 1), borderType=cv2.BORDER_REFLECT)
+
+
+def guided_filter(guide, src, r, eps):
+    """He et al. guided filter (grey guide) -- snaps a coarse matte to RGB edges."""
+    I = _np(guide)
+    p = _np(src)
+    mI, mp = _box(I, r), _box(p, r)
+    cov = _box(I * p, r) - mI * mp
+    var = _box(I * I, r) - mI * mI
+    a = cov / (var + eps)
+    b = mp - a * mI
+    return _box(a, r) * I + _box(b, r)
+
+
+def depth_edge_weight(disp, scale=1.0, lo=0.04, hi=0.10):
+    """1 at depth discontinuities (subject silhouette vs background), 0 on
+    continuous surfaces (table, tray) -- where the sharp zone must fade out
+    gradually instead of ending in a crisp cut-out line."""
+    r = max(1, int(round(3 * scale)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+    d = _np(disp)
+    grad = cv2.dilate(d, k) - cv2.erode(d, k)
+    return smoothstep((grad - lo) / (hi - lo)).astype(np.float32)
+
+
+def refine_matte_contour(matte, img, scale=1.0, gain=2.6, edge=None):
+    """Edge-aware matte with a sub-pixel soft contour (~1px @1080, ~2px @4K).
+
+    The depth-resolution matte is upsampled (soft, several px wide), snapped to
+    the true glass contour with a guided filter on the frame luma, then the
+    transition is re-steepened around 0.5 so only a thin anti-aliased band
+    remains -- a natural lens-like edge instead of a hard cut-out step.
+    """
+    g = guided_filter(luma(_np(img)), matte, max(1, int(round(4 * scale))), 2e-3)
+    crisp = smoothstep((g - 0.5) * gain + 0.5).astype(np.float32)
+    if edge is None:
+        return crisp
+    # only steepen across real depth breaks; elsewhere keep the gradual matte
+    return (matte + (crisp - matte) * edge).astype(np.float32)
+
+
+def push_pull_fill(img, valid, min_size=4):
+    """Fill pixels where ``valid`` == 0 from their valid neighbourhood.
+
+    Pyramid push-pull: pre-multiplied colour and weight are box-reduced down to
+    a tiny level, then each level's holes are filled from the coarser level on
+    the way back up.  The result extends background colours smoothly inward
+    underneath the excluded subject, so a disc blur centred near the subject
+    edge gathers background (not glass) and flows seamlessly behind it.
+    """
+    img = _np(img)
+    w = _np(valid)
+    chan = img.ndim == 3
+    if not chan:
+        img = img[..., None]
+    pyr = []
+    c, a = img * w[..., None], w
+    while min(a.shape[:2]) > min_size:
+        pyr.append((c, a))
+        h2, w2 = (a.shape[0] + 1) // 2, (a.shape[1] + 1) // 2
+        c = cv2.resize(c, (w2, h2), interpolation=cv2.INTER_AREA)
+        a = cv2.resize(a, (w2, h2), interpolation=cv2.INTER_AREA)
+        if c.ndim == 2:
+            c = c[..., None]
+    fill = c / np.maximum(a, 1e-8)[..., None]
+    for c, a in reversed(pyr):
+        up = cv2.resize(fill, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LINEAR)
+        if up.ndim == 2:
+            up = up[..., None]
+        an = np.clip(a, 0.0, 1.0)[..., None]
+        cur = c / np.maximum(a, 1e-8)[..., None]
+        fill = cur * an + up * (1.0 - an)
+    return fill if chan else fill[..., 0]
+
+
+def defocus_composite(lin, matte, coc, levels=None, bloom=(0.80, 2.5)):
+    """Background bokeh that never sees the in-focus subject.
+
+    1. exclude subject pixels (matte > 1%, plus a 1px guard ring)
+    2. push-pull inpaint background colour AND CoC underneath the subject
+    3. highlight boost + variable-radius circular disc gather (linear light)
+    4. soft-alpha composite of the untouched sharp subject over it
+    Returns (linear result, defocus alpha).
+    """
+    hole = (matte > 0.01).astype(np.uint8)
+    hole = cv2.dilate(hole, np.ones((3, 3), np.uint8))
+    valid = 1.0 - hole.astype(np.float32)
+    bg_lin = push_pull_fill(lin, valid)
+    bg_coc = push_pull_fill(coc, valid)
+    boosted = highlight_boost_linear(bg_lin, *bloom)
+    blurred = layered_bokeh(boosted, bg_coc, levels)
+    m = matte[..., None]
+    return lin * m + blurred * (1.0 - m), (1.0 - matte)
+
+
+def foreground_over(out_lin, lin, fg_alpha, radius, under):
+    """Spill blurred near-plane pixels (``fg_alpha``) over ``under`` (subject)."""
+    if radius < 0.5 or fg_alpha.max() <= 0:
+        return out_lin
+    k = disc_kernel(radius)
+    fa = cv2.filter2D(fg_alpha, -1, k, borderType=cv2.BORDER_REFLECT)
+    fc = cv2.filter2D(lin * fg_alpha[..., None], -1, k, borderType=cv2.BORDER_REFLECT)
+    spill = (fa * under)[..., None]
+    return out_lin * (1.0 - spill) + fc * under[..., None]
 
 
 def render_85mm_frame(img, coc_signed, bloom_gain=3.0, rolloff=4.0 / 3.0):

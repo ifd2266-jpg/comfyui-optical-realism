@@ -1,29 +1,35 @@
 #!/usr/bin/env python3
 """
-Sony FE 85mm f/1.4 GM video bokeh pipeline (iced-coffee pour clip).
+Sony FE 85mm f/1.4 GM video bokeh pipeline (iced-coffee pour clip) -- v2.
 
 Stages
-  1. depth   : Depth Anything V2 ONNX depth cache  (depth_cache_dav2.py)
-  2. prep    : temporally aligned disparity -> signed CoC maps, with
-               - per-frame affine alignment of the relative depth to the clip
-                 median (removes Depth-Anything scale/shift flicker)
-               - focus locked on the centre glass label (constant over clip),
-                 depth-of-field slab wide enough to hold falling ice + spout
-               - strong temporal Gaussian smoothing applied to the CoC map
-                 itself, with a "sharp-now" clamp so moving in-focus objects
-                 never inherit stale blur
-               - glass-rim band (y 34%..44%): one STATIC CoC map computed as a
-                 temporal near-envelope (low percentile of CoC over the clip)
-               - static temporal-median RGB guide (clip median frame)
-  3. render  : layered circular-disc gather bokeh in linear light with
-               specular boost (bloom) + highlight roll-off.
-               Inside the rim band, defocused pixels are taken from the blurred
-               static guide with a static alpha, so the blur along the rim is
-               bit-identical in every frame (cannot move or breathe).
+  1. depth   : Depth Anything V2 ONNX depth cache (depth_cache_dav2.py) -- reused
+  2. prep    : per-frame affine alignment of the relative depth to the clip
+               median (removes Depth-Anything scale/shift flicker), focus locked
+               on the glass label, slab back edge just behind the pitcher spout.
+               Builds three disparity fields at depth resolution:
+                 A_static : temporal median            (static scene)
+                 A_dyn    : light temporal smoothing + "sharp now" envelope
+                 m_always : low-percentile focus matte (pixels in focus all clip,
+                            i.e. the glass body -> its walls can never flicker)
+  3. render  : per frame
+               - motion mask = |frame - static temporal-median RGB guide|
+               - in-focus matte = max(m_always, lerp(m_static, m_now, motion)),
+                 snapped to the RGB contour (guided filter), ~1px soft edge,
+                 NO dilation (background outside the glass is never kept sharp)
+               - CoC = lerp(CoC(A_static), CoC(A_dyn), motion), steep ramp
+               - subject excluded, background colours + CoC push-pull inpainted
+                 underneath it, circular f/1.4 disc gather in linear light with
+                 specular bloom, soft-alpha composite, roll-off on defocus only
+               - rim band (y 34..44%) and all static background: blurred static
+                 guide, so the blur there is identical in every frame
+               - no sharpening / micro-contrast anywhere
 
 Usage
-  python3 video_bokeh_85mm.py preview   # 3-frame grid + rim_test.mp4
-  python3 video_bokeh_85mm.py full --width 1080
+  python3 video_bokeh_85mm.py preview            # preview_v2.jpg + rim_test_v2.mp4
+  python3 video_bokeh_85mm.py full --width 1080  # full clip
+  options: --max-blur (bg disc radius / width), --dof-range (slab margin behind
+           the spout, disparity units), --fg-ratio (foreground / max blur)
 """
 import argparse
 import json
@@ -35,13 +41,13 @@ import time
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, minimum_filter1d
+from scipy.ndimage import gaussian_filter1d
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from apply_optical_85mm import (disc_kernel, highlight_boost_linear,  # noqa: E402
-                                highlight_rolloff, layered_bokeh, smoothstep,
-                                thin_lens_coc_px, to_display, to_linear,
-                                vignette)
+from apply_optical_85mm import (coc_ramp_px, defocus_composite,  # noqa: E402
+                                depth_edge_weight, focus_matte, foreground_over,
+                                highlight_rolloff, refine_matte_contour, smoothstep,
+                                to_display, to_linear, vignette)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIDEO = os.path.join(HERE, "renders", "input.mov")
@@ -50,23 +56,19 @@ OUT = os.path.join(HERE, "renders")
 FPS = 60
 
 P = dict(
-    # focus lock regions (fractions of frame: x0, x1, y0, y1)
-    label_roi=(0.27, 0.47, 0.47, 0.60),      # "MADE JUST FOR YOU" label
-    spout_roi=(0.36, 0.58, 0.16, 0.30),      # pitcher / spout above the glass
+    label_roi=(0.27, 0.47, 0.47, 0.60),      # "MADE JUST FOR YOU" label (x0,x1,y0,y1)
+    spout_roi=(0.36, 0.58, 0.16, 0.30),      # pitcher spout above the glass
     rim_band=(0.34, 0.44),                    # stationary transparent rim band
     rim_feather=0.025,
-    bg_radius_frac=0.026,      # background disc radius as fraction of width
-    fg_scale=0.35,             # foreground bokeh = 35% of equivalent background
-    tol_front=0.05,            # DOF slab in front of focus (disparity units)
-    back_margin=0.04,          # extra slab behind the spout depth
-    coc_sigma_t=8.0,           # temporal Gaussian on CoC (frames @60fps)
-    sharp_now_slack=0.10,      # fraction of background CoC
-    sharp_now_window=7,        # temporal near-envelope for the clamp (frames)
-    near_dilate=2,             # spatial near-envelope (px @518)
-    subject_col=(0.18, 0.80, 0.0, 0.76),  # pour column: glass + spout + ice path
-    subject_dilate=6,          # stronger near-envelope inside the pour column
+    max_blur=0.050,            # background disc radius / frame width (v1: 0.026)
+    dof_range=0.04,            # slab extends this far behind the spout (v1: ~0.04+soft ramp)
+    tol_front=0.06,            # slab in front of the label
+    slab_soft=0.012,           # half-width of the matte transition (disparity)
+    gamma_back=0.55,           # <1: blur rises steeply right behind the subject
+    fg_ratio=0.38,             # foreground (plate) blur / max blur
+    d_fg_full=0.78,            # disparity where fg blur reaches fg_ratio (plate)
+    m_always_pct=8,            # percentile for the always-in-focus matte
     dyn_thresh=0.035,          # |frame - median guide| marking a moving object
-    rim_percentile=15,         # temporal near-envelope percentile for rim band
     bloom_threshold=0.80,
     bloom_gain=2.5,
     rolloff=4.0 / 3.0,
@@ -133,21 +135,20 @@ def roi(a, r):
     return a[..., int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)]
 
 
-def prepare_coc():
-    path = os.path.join(CACHE, "coc_maps.npz")
-    if os.path.exists(path):
-        z = np.load(path)
-        return z["coc"], z["coc_rim"], json.loads(str(z["meta"]))
-    t0 = time.time()
-    D = np.load(os.path.join(CACHE, "depth_raw.npy")).astype(np.float32)  # N,518,518
-    n = D.shape[0]
 
-    # -- 1) temporal affine alignment to the clip-median disparity ------------
+
+# ----------------------------------------------------------------------------
+# stage 2: depth preparation (depth resolution, uses cached ONNX output)
+# ----------------------------------------------------------------------------
+def aligned_disparity():
+    path = os.path.join(CACHE, "disp_aligned.npy")
+    if os.path.exists(path):
+        return np.load(path).astype(np.float32)
+    D = np.load(os.path.join(CACHE, "depth_raw.npy")).astype(np.float32)
     ref = np.median(D[::2], axis=0)
     A = np.empty_like(D)
-    for i in range(n):
-        d = D[i].ravel()
-        r = ref.ravel()
+    for i in range(len(D)):
+        d, r = D[i].ravel(), ref.ravel()
         m = np.ones_like(d, bool)
         for _ in range(3):                      # robust re-weighted LSQ
             X = np.stack([d[m], np.ones(m.sum(), np.float32)], 1)
@@ -157,63 +158,29 @@ def prepare_coc():
         A[i] = a * D[i] + b
     lo, hi = np.percentile(ref, 1), np.percentile(ref, 99.5)
     A = (A - lo) / (hi - lo)
-    refn = (ref - lo) / (hi - lo)
+    np.save(path, A.astype(np.float16))
+    return A
 
-    # -- 2) focus lock: constant over the whole clip ---------------------------
+
+def prepare():
+    A = aligned_disparity()
     d_focus = float(np.median(roi(A, P["label_roi"])))
     d_spout = float(np.percentile(roi(A[:240], P["spout_roi"]), 30))
-    tol_back = max(d_focus - d_spout + P["back_margin"], 0.06)
-    d_bg = float(np.percentile(refn, 3))
-    # scale so the far background lands at bg_radius_frac of the frame width
-    # (radius expressed in "518-px" units here; scaled at render time)
-    bg_r518 = P["bg_radius_frac"] * 518
-    max_coc = bg_r518 / max(d_focus - d_bg - tol_back, 1e-3)
-
-    # -- 3) spatial near-envelope (sharp subject silhouettes) + per-frame CoC ---
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * P["near_dilate"] + 1,) * 2)
-    ks = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * P["subject_dilate"] + 1,) * 2)
-    col = np.zeros((518, 518), np.float32)
-    x0, x1, y0, y1 = P["subject_col"]
-    col[int(y0 * 518):int(y1 * 518), int(x0 * 518):int(x1 * 518)] = 1
-    col = cv2.GaussianBlur(col, (0, 0), 8)
-    C = np.empty_like(A)
-    for i in range(n):
-        g = cv2.GaussianBlur(A[i], (0, 0), 1.2)
-        disp = cv2.dilate(g, k) * (1 - col) + cv2.dilate(g, ks) * col
-        C[i] = thin_lens_coc_px(disp, d_focus, max_coc, P["fg_scale"],
-                                P["tol_front"], tol_back)
-    C = np.clip(C, -bg_r518 * 1.6, bg_r518 * 1.6)
-
-    # -- 4) strong temporal smoothing of the CoC map itself ---------------------
-    Cs = gaussian_filter1d(C, P["coc_sigma_t"], axis=0, mode="nearest")
-    slack = P["sharp_now_slack"] * bg_r518
-    abss = np.abs(Cs)
-    # never let smoothing add blur to something that is in focus right now:
-    # clamp to a short temporal near-envelope (min |CoC| over +-3 frames) so
-    # fast objects (falling ice, pour stream) stay sharp despite the long filter
-    absn = minimum_filter1d(np.abs(C), P["sharp_now_window"], axis=0, mode="nearest")
-    lim = absn + slack
-    Cs = np.where(abss > lim, np.sign(Cs) * lim, Cs)
-    # light spatial smoothing so the radius field has no pixel-level texture
-    for i in range(n):
-        Cs[i] = cv2.GaussianBlur(Cs[i], (0, 0), 1.0)
-
-    # -- 5) rim band: static temporal near-envelope ------------------------------
-    # low percentile of |CoC| over the clip == "nearest the pixel ever is";
-    # one 2-D map shared by every frame -> zero temporal change.
-    coc_rim = np.percentile(np.abs(C), P["rim_percentile"], axis=0).astype(np.float32)
-    coc_rim = cv2.GaussianBlur(coc_rim, (0, 0), 1.0)
-
-    meta = dict(d_focus=d_focus, d_spout=d_spout, tol_back=tol_back, d_bg=d_bg,
-                max_coc_518=max_coc, bg_r518=bg_r518)
-    np.savez(path, coc=Cs.astype(np.float16), coc_rim=coc_rim, meta=json.dumps(meta))
-    print("CoC prep", f"{time.time() - t0:.1f}s", meta)
-    return Cs.astype(np.float16), coc_rim, meta
+    slab_back = d_spout - P["dof_range"]
+    slab_front = d_focus + P["tol_front"]
+    A_static = np.median(A, axis=0)
+    d_bg = float(np.percentile(A_static, 3))
+    # dynamic field: light temporal smoothing, but never farther than "now"
+    # (moving in-focus objects -- ice, stream, spout -- stay sharp)
+    A_dyn = np.maximum(gaussian_filter1d(A, 2.0, axis=0, mode="nearest"), A)
+    M = focus_matte(A, slab_back, slab_front, P["slab_soft"])
+    m_always = np.percentile(M, P["m_always_pct"], axis=0).astype(np.float32)
+    meta = dict(d_focus=d_focus, d_spout=d_spout, slab_back=slab_back,
+                slab_front=slab_front, d_bg=d_bg)
+    print("prep", json.dumps(meta))
+    return A_static, A_dyn, m_always, meta
 
 
-# ----------------------------------------------------------------------------
-# static temporal-median RGB guide
-# ----------------------------------------------------------------------------
 def median_guide(w, h, n, step=4):
     path = os.path.join(CACHE, f"median_guide_{w}x{h}.png")
     if os.path.exists(path):
@@ -231,71 +198,89 @@ def median_guide(w, h, n, step=4):
 # ----------------------------------------------------------------------------
 class Renderer:
     def __init__(self, w, h, n, y0=0, y1=None):
-        """Render frames of size w x h; optionally only rows y0:y1 (ROI)."""
         self.w, self.h, self.n = w, h, n
-        self.coc, self.coc_rim, self.meta = prepare_coc()
-        self.scale = w / 518.0
-        self.rmax = self.meta["bg_r518"] * self.scale * 1.6
-        pad = int(math.ceil(self.rmax)) + 8
+        self.A_static, self.A_dyn, m_always518, self.meta = prepare()
+        self.s = w / 1080.0
+        self.r_bg = P["max_blur"] * w
+        self.r_fg = P["fg_ratio"] * self.r_bg
+        pad = int(math.ceil(self.r_bg * 1.2)) + 16
         self.y0, self.y1 = y0, (h if y1 is None else y1)
-        self.py0, self.py1 = max(0, self.y0 - pad), min(h, self.y1 + pad)
+        self.py0, self.py1 = max(0, y0 - pad), min(h, self.y1 + pad)
+        mt = self.meta
 
-        # rim band blend weight (full-frame rows)
         yy = (np.arange(h, dtype=np.float32) + 0.5) / h
         b0, b1 = P["rim_band"]
         f = P["rim_feather"]
         wb = np.minimum(smoothstep((yy - (b0 - f)) / f), smoothstep(((b1 + f) - yy) / f))
         self.wband = wb[self.py0:self.py1, None]
 
-        # static rim products: CoC, alpha, blurred guide (computed once)
-        rim = self.up(self.coc_rim)
-        self.rim_alpha = smoothstep(rim / 1.5)[..., None]
-        guide = median_guide(w, h, n)[self.py0:self.py1].astype(np.float32) / 255
-        self.guide = guide
-        glin = highlight_boost_linear(to_linear(guide), P["bloom_threshold"], P["bloom_gain"])
-        self.guide_blur = layered_bokeh(glin, rim)
+        self.guide = median_guide(w, h, n)[self.py0:self.py1].astype(np.float32) / 255
+        As = self.up(self.A_static)
+        self.coc_static = self.coc(As)
+        self.edge_static = depth_edge_weight(As, self.s)
+        self.m_always = refine_matte_contour(np.clip(self.up(m_always518), 0, 1), self.guide,
+                                             self.s, edge=self.edge_static)
+        m_st = refine_matte_contour(self.matte(As), self.guide, self.s, edge=self.edge_static)
+        self.m_static = np.maximum(m_st, self.m_always)
+        # static background bokeh from the temporal-median guide (computed once)
+        glin = to_linear(self.guide)
+        self.bg_static, _ = defocus_composite(glin, self.m_static, np.abs(self.coc_static),
+                                              bloom=(P["bloom_threshold"], P["bloom_gain"]))
         self.vig = vignette(np.ones((h, w, 3), np.float32), P["vignette"])[self.py0:self.py1]
 
+    # helpers ---------------------------------------------------------------
     def up(self, m518):
-        m = cv2.resize(m518.astype(np.float32), (self.w, self.h), interpolation=cv2.INTER_CUBIC)
-        return m[self.py0:self.py1] * self.scale
+        m = cv2.resize(m518.astype(np.float32), (self.w, self.h), interpolation=cv2.INTER_LINEAR)
+        return m[self.py0:self.py1]
 
+    def coc(self, disp):
+        mt = self.meta
+        return coc_ramp_px(disp, mt["slab_back"], mt["slab_front"], mt["d_bg"], self.r_bg,
+                           P["fg_ratio"], P["d_fg_full"], P["gamma_back"])
+
+    def matte(self, disp):
+        mt = self.meta
+        return focus_matte(disp, mt["slab_back"], mt["slab_front"], P["slab_soft"])
+
+    # per frame -------------------------------------------------------------
     def render(self, idx, rgb_u8):
         img = rgb_u8[self.py0:self.py1].astype(np.float32) / 255
         lin0 = to_linear(img)
-        cs = self.up(self.coc[idx])                     # signed radius (px)
 
-        # foreground blur spreads across its own silhouette edge (scatter-like)
-        fg = np.clip(-cs, 0, None)
-        coc = np.abs(cs)
-        if fg.max() > 0.5:
-            r = int(math.ceil(fg.max()))
-            fgd = cv2.dilate(fg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2))
-            coc = np.maximum(coc, cv2.GaussianBlur(fgd, (0, 0), r / 2 + 0.5))
-
-        lin = highlight_boost_linear(lin0, P["bloom_threshold"], P["bloom_gain"])
-        out = layered_bokeh(lin, coc)
-        # razor-sharp where in focus (exact source pixels, no boost)
-        a = smoothstep(coc / 1.5)[..., None]
-        out = lin0 + (out - lin0) * a
-
-        # rim band: static guide blur with static alpha.  Where a moving
-        # in-focus object (ice, stream, spout) covers the band, the frame
-        # differs from the median guide -> keep the live sharp pixel instead
-        # of painting the static background over it.
-        diff = cv2.GaussianBlur(np.abs(img - self.guide).max(-1), (0, 0), 2.0)
+        # motion mask vs. the static temporal-median guide
+        diff = cv2.GaussianBlur(np.abs(img - self.guide).max(-1), (0, 0), 2.0 * self.s)
         dyn = smoothstep((diff - P["dyn_thresh"]) / P["dyn_thresh"])
-        dyn = cv2.dilate(dyn, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-        ra = self.rim_alpha * (1.0 - dyn[..., None])
-        rim_out = lin0 + (self.guide_blur - lin0) * ra
-        wb = self.wband[..., None]
-        out = out + (rim_out - out) * wb
-        alpha = a + (ra - a) * wb
+        k = max(3, int(7 * self.s) | 1)
+        dyn = cv2.GaussianBlur(cv2.dilate(dyn, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))),
+                               (0, 0), 2.0 * self.s)
 
-        # highlight roll-off acts on the defocused (bloomed) light only, so the
-        # in-focus subject keeps its exact tonality
+        Ad = self.up(self.A_dyn[idx])
+        m_now = refine_matte_contour(self.matte(Ad), img, self.s,
+                                     edge=depth_edge_weight(Ad, self.s))
+        matte = np.maximum(self.m_always, self.m_static + (m_now - self.m_static) * dyn)
+        coc_s = self.coc_static + (self.coc(Ad) - self.coc_static) * dyn
+
+        # background: subject excluded + inpainted underneath, disc bokeh
+        out, alpha = defocus_composite(lin0, matte, np.abs(coc_s),
+                                       bloom=(P["bloom_threshold"], P["bloom_gain"]))
+        # static regions (and always the rim band) use the static guide bokeh;
+        # widen the motion mask by the blur radius so moving blur is not cut off
+        rw = max(3, int(self.r_bg) | 1)
+        dyn_w = cv2.GaussianBlur(cv2.dilate(dyn, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rw, rw))),
+                                 (0, 0), self.r_bg / 3)
+        use_static = np.clip(1.0 - dyn_w, 0, 1)[..., None]
+        use_static = use_static + (1.0 - use_static) * self.wband[..., None]
+        bg_mix = self.bg_static + (out - self.bg_static) * (1.0 - use_static)
+        m3 = matte[..., None]
+        out = lin0 * m3 + bg_mix * (1.0 - m3)
+
+        # foreground (plate / front table) spills softly over the subject
+        fg_alpha = smoothstep(np.clip(-coc_s, 0, None) / max(self.r_fg * 0.5, 1e-3))
+        out = foreground_over(out, lin0, fg_alpha, self.r_fg * 0.8, matte)
+
+        # highlight roll-off on defocused light only; subject tonality untouched
         d0 = to_display(lin0)
-        disp = d0 + (highlight_rolloff(to_display(out), P["rolloff"]) - d0) * alpha
+        disp = d0 + (highlight_rolloff(to_display(out), P["rolloff"]) - d0) * alpha[..., None]
         disp = np.clip(disp * self.vig, 0, 1)
         o = (disp * 255 + 0.5).astype(np.uint8)
         return o[self.y0 - self.py0:self.y1 - self.py0]
@@ -304,85 +289,75 @@ class Renderer:
 def label(img, text):
     img = img.copy()
     s = max(img.shape[1] / 1080, 0.4)
-    cv2.putText(img, text, (int(16 * s), int(44 * s)), cv2.FONT_HERSHEY_SIMPLEX,
-                1.1 * s, (0, 0, 0), int(5 * s), cv2.LINE_AA)
-    cv2.putText(img, text, (int(16 * s), int(44 * s)), cv2.FONT_HERSHEY_SIMPLEX,
-                1.1 * s, (255, 255, 255), int(2 * s), cv2.LINE_AA)
+    for col, th in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+        cv2.putText(img, text, (int(16 * s), int(44 * s)), cv2.FONT_HERSHEY_SIMPLEX,
+                    1.1 * s, col, int(th * s), cv2.LINE_AA)
     return img
+
+
+def dims(width):
+    W0, H0, n = probe(VIDEO)
+    return width, int(round(H0 * width / W0 / 2)) * 2, n
 
 
 # ----------------------------------------------------------------------------
 def cmd_preview(a):
-    W0, H0, n = probe(VIDEO)
-    w = a.width
-    h = int(round(H0 * w / W0 / 2)) * 2
+    w, h, n = dims(a.width)
     R = Renderer(w, h, n)
+    t = 3.0
+    i = int(round(t * FPS))
+    _, f = next(read_frames(VIDEO, w, h, i, 1))
+    t0 = time.time()
+    o = R.render(i, f)
+    print(f"frame {i} rendered in {time.time() - t0:.1f}s")
+    cv2.imwrite(os.path.join(OUT, "preview_v2_3.0s.png"), cv2.cvtColor(o, cv2.COLOR_RGB2BGR))
+    sbs = np.hstack([label(f, "original 3.0s"), np.full((h, 8, 3), 255, np.uint8),
+                     label(o, "85mm f/1.4 GM v2 3.0s")])
+    cv2.imwrite(os.path.join(OUT, "preview_v2.jpg"), cv2.cvtColor(sbs, cv2.COLOR_RGB2BGR),
+                [cv2.IMWRITE_JPEG_QUALITY, 94])
 
-    # 1) 3-frame grid: before (top) / after (bottom)
-    tops, bots = [], []
-    for t in (0.5, 3.0, 6.5):
-        i = int(round(t * FPS))
-        _, f = next(read_frames(VIDEO, w, h, i, 1))
-        t0 = time.time()
-        o = R.render(i, f)
-        print(f"frame {i} rendered in {time.time() - t0:.1f}s")
-        cv2.imwrite(os.path.join(OUT, f"preview_{t:.1f}s.png"), cv2.cvtColor(o, cv2.COLOR_RGB2BGR))
-        tops.append(label(f, f"original {t:.1f}s"))
-        bots.append(label(o, f"85mm f/1.4 GM {t:.1f}s"))
-    grid = np.vstack([np.hstack(tops), np.hstack(bots)])
-    gs = 0.5 if w >= 1080 else 1.0
-    grid = cv2.resize(grid, None, fx=gs, fy=gs, interpolation=cv2.INTER_AREA)
-    cv2.imwrite(os.path.join(OUT, "preview_grid.jpg"), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR),
-                [cv2.IMWRITE_JPEG_QUALITY, 93])
-
-    # 2) 2 s cropped rim-stability clip (original over processed)
+    # 2 s rim-stability clip, cropped (original over processed), no debug marks
     y0 = int(h * 0.26) // 2 * 2
     y1 = int(h * 0.52) // 2 * 2
     Rc = Renderer(w, h, n, y0, y1)
-    start = int(a.rim_start * FPS)
-    cnt = 2 * FPS
-    W = Writer(os.path.join(OUT, "rim_test.mp4"), w, 2 * (y1 - y0))
-    origs, outs = [], []
+    start, cnt = int(a.rim_start * FPS), 2 * FPS
+    W = Writer(os.path.join(OUT, "rim_test_v2.mp4"), w, 2 * (y1 - y0))
+    outs, origs = [], []
     t0 = time.time()
     for i, f in read_frames(VIDEO, w, h, start, cnt):
         o = Rc.render(i, f)
-        oc = f[y0:y1]
-        bh = y1 - y0
-        guides = o.copy()
-        for frac in P["rim_band"]:   # mark rim band on the processed half
-            yy = int(frac * h) - y0
-            if 0 <= yy < bh:
-                guides[yy:yy + 2, :24] = (255, 60, 60)
-                guides[yy:yy + 2, -24:] = (255, 60, 60)
-        W.write(np.vstack([label(oc, "original"), label(guides, "85mm f/1.4 GM")]))
-        origs.append(oc[::2, ::2].astype(np.float32))
-        outs.append(o[::2, ::2].astype(np.float32))
+        W.write(np.vstack([label(f[y0:y1], "original"), label(o, "85mm f/1.4 GM v2")]))
+        outs.append(o.astype(np.float32))
+        origs.append(f[y0:y1].astype(np.float32))
     W.close()
     print(f"rim clip {cnt} frames in {time.time() - t0:.0f}s")
 
-    # jitter metric on the rim band, background pixels only (outside the glass)
     O, S = np.stack(outs), np.stack(origs)
-    by0 = (int(P["rim_band"][0] * h) - y0) // 2
-    by1 = (int(P["rim_band"][1] * h) - y0) // 2
-    alpha = Rc.rim_alpha[(y0 - Rc.py0)::2][:O.shape[1], ::2, 0][by0:by1]
-    # background pixels never touched by a moving object during the clip
-    still = (np.abs(S[:, by0:by1] - Rc.guide[(y0 - Rc.py0)::2][:O.shape[1], ::2][by0:by1] * 255)
-             .max(-1) < P["dyn_thresh"] * 255 * 0.5).all(0)
-    bgm = (alpha > 0.98) & still
-    dO = np.abs(np.diff(O[:, by0:by1], axis=0)).mean(-1)[:, bgm]
-    dS = np.abs(np.diff(S[:, by0:by1], axis=0)).mean(-1)[:, bgm]
+    by0, by1 = int(P["rim_band"][0] * h) - y0, int(P["rim_band"][1] * h) - y0
+    g = Rc.guide[y0 - Rc.py0:y1 - Rc.py0] * 255
+    still = (np.abs(S - g).max(-1) < P["dyn_thresh"] * 255 * 0.5).all(0)
+    mt = Rc.m_static[y0 - Rc.py0:y1 - Rc.py0]
+    bgm = (mt < 0.01) & still
+    bgm[:by0] = False
+    bgm[by1:] = False
+    edge = (mt > 0.02) & (mt < 0.98)
+    edge[:by0] = False
+    dO = np.abs(np.diff(O, axis=0)).mean(-1)
+    dS = np.abs(np.diff(S, axis=0)).mean(-1)
     rep = dict(rim_band_bg_pixels=int(bgm.sum()),
-               processed_mean_abs_frame_delta=float(dO.mean()),
-               processed_max_abs_frame_delta=float(dO.max()),
-               original_mean_abs_frame_delta=float(dS.mean()))
+               processed_bg_mean_abs_frame_delta=float(dO[:, bgm].mean()),
+               processed_bg_max_abs_frame_delta=float(dO[:, bgm].max()),
+               original_bg_mean_abs_frame_delta=float(dS[:, bgm].mean()),
+               glass_contour_pixels=int(edge.sum()),
+               processed_contour_mean_delta=float(dO[:, edge].mean()),
+               original_contour_mean_delta=float(dS[:, edge].mean()),
+               params={k: P[k] for k in ("max_blur", "dof_range", "fg_ratio", "gamma_back")})
     print(json.dumps(rep, indent=1))
-    json.dump(rep, open(os.path.join(OUT, "rim_test_metrics.json"), "w"), indent=1)
+    json.dump(rep, open(os.path.join(OUT, "rim_test_v2_metrics.json"), "w"), indent=1)
 
 
 def cmd_full(a):
-    W0, H0, n = probe(VIDEO)
-    w = a.width
-    h = int(round(H0 * w / W0 / 2)) * 2
+    w, h, n = dims(a.width)
     R = Renderer(w, h, n)
     out = os.path.join(OUT, f"coffee_85mm_f1.4_{w}x{h}.mp4")
     tmp = out + ".video.mp4"
@@ -405,4 +380,9 @@ if __name__ == "__main__":
     ap.add_argument("--width", type=int, default=1080)
     ap.add_argument("--rim-start", type=float, default=2.0)
     ap.add_argument("--crf", type=int, default=16)
-    cmd_preview(ap.parse_args()) if ap.parse_args().mode == "preview" else cmd_full(ap.parse_args())
+    ap.add_argument("--max-blur", type=float, default=P["max_blur"])
+    ap.add_argument("--dof-range", type=float, default=P["dof_range"])
+    ap.add_argument("--fg-ratio", type=float, default=P["fg_ratio"])
+    args = ap.parse_args()
+    P.update(max_blur=args.max_blur, dof_range=args.dof_range, fg_ratio=args.fg_ratio)
+    (cmd_preview if args.mode == "preview" else cmd_full)(args)

@@ -1,0 +1,15 @@
+{
+ "rim_band_bg_pixels": 40719,
+ "processed_bg_mean_abs_frame_delta": 1.5134128261706792e-06,
+ "processed_bg_max_abs_frame_delta": 0.3333333432674408,
+ "original_bg_mean_abs_frame_delta": 0.08475551754236221,
+ "glass_contour_pixels": 4218,
+ "processed_contour_mean_delta": 5.767638206481934,
+ "original_contour_mean_delta": 6.408432960510254,
+ "params": {
+  "max_blur": 0.05,
+  "dof_range": 0.04,
+  "fg_ratio": 0.38,
+  "gamma_back": 0.55
+ }
+}
